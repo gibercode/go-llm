@@ -40,6 +40,28 @@ jobs:
           go-version-file: go.mod
       - name: Test
         run: go test ./...
+      - name: Inspect OIDC identity
+        shell: bash
+        run: |
+          node <<'NODE'
+          (async () => {
+            const url = new URL(process.env.ACTIONS_ID_TOKEN_REQUEST_URL);
+            url.searchParams.set('audience', 'sts.amazonaws.com');
+            const response = await fetch(url, {
+              headers: { Authorization: `Bearer ${process.env.ACTIONS_ID_TOKEN_REQUEST_TOKEN}` },
+            });
+            if (!response.ok) {
+              throw new Error(`OIDC request failed: HTTP ${response.status}`);
+            }
+            const { value } = await response.json();
+            const { sub, aud } = JSON.parse(Buffer.from(value.split('.')[1], 'base64url').toString());
+            // Print only the identity fields; never print the token or response body.
+            console.log(JSON.stringify({ sub, aud }, null, 2));
+          })().catch(() => {
+            console.error('Unable to inspect OIDC identity. Token details have been withheld.');
+            process.exitCode = 1;
+          });
+          NODE
       - name: Authenticate to AWS with OIDC
         uses: aws-actions/configure-aws-credentials@v6.3.2
         with:
