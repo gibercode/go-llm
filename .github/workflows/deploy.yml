@@ -1,0 +1,136 @@
+name: Deploy to EC2
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ec2-production
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      AWS_REGION: ${{ vars.AWS_REGION }}
+      AWS_ROLE_ARN: ${{ vars.AWS_ROLE_ARN }}
+      ECR_REPOSITORY: ${{ vars.ECR_REPOSITORY }}
+      EC2_INSTANCE_ID: ${{ vars.EC2_INSTANCE_ID }}
+    steps:
+      - uses: actions/checkout@v6
+      - name: Validate configuration
+        shell: bash
+        run: |
+          set -euo pipefail
+          : "${AWS_REGION:?Set AWS_REGION in repository variables}"
+          : "${AWS_ROLE_ARN:?Set AWS_ROLE_ARN in repository variables}"
+          : "${ECR_REPOSITORY:?Set ECR_REPOSITORY in repository variables}"
+          : "${EC2_INSTANCE_ID:?Set EC2_INSTANCE_ID in repository variables}"
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: go.mod
+      - name: Test
+        run: go test ./...
+      - name: Authenticate to AWS with OIDC
+        uses: aws-actions/configure-aws-credentials@v6.3.2
+        with:
+          role-to-assume: ${{ env.AWS_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+      - name: Login to ECR
+        id: ecr
+        uses: aws-actions/amazon-ecr-login@v2
+      - uses: docker/setup-buildx-action@v3
+      - name: Build and publish
+        id: build
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          platforms: linux/amd64
+          push: true
+          tags: ${{ steps.ecr.outputs.registry }}/${{ env.ECR_REPOSITORY }}:${{ github.sha }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+      - name: Deploy through Systems Manager
+        shell: bash
+        env:
+          API_IMAGE: ${{ steps.ecr.outputs.registry }}/${{ env.ECR_REPOSITORY }}@${{ steps.build.outputs.digest }}
+        run: |
+          set -euo pipefail
+          compose_payload=$(base64 < compose.yaml | tr -d '\n')
+
+          # Generate the remote command on the runner; transfer no secrets.
+          {
+            cat <<'REMOTE'
+          set -eu
+          install -d -o ubuntu -g ubuntu -m 700 /home/ubuntu/gemini-llm
+          runuser -u ubuntu -- bash <<'DEPLOY_AS_UBUNTU'
+          set -euo pipefail
+          cd /home/ubuntu/gemini-llm
+          exec 9>.deploy.lock
+          flock -n 9 || { echo 'Another deployment is running.' >&2; exit 1; }
+          umask 077
+          REMOTE
+            printf 'export AWS_REGION=%q\n' "$AWS_REGION"
+            printf 'export API_IMAGE=%q\n' "$API_IMAGE"
+            printf "printf '%%s' '%s' | base64 -d > compose.yaml\n" "$compose_payload"
+            cat <<'REMOTE'
+          test -s .env || { echo 'Create /home/ubuntu/gemini-llm/.env first.' >&2; exit 1; }
+          docker compose version
+          docker compose --project-name gemini-llm config --quiet
+          export DOCKER_CONFIG
+          DOCKER_CONFIG=$(mktemp -d)
+          trap 'rm -rf "$DOCKER_CONFIG"' EXIT
+          aws ecr get-login-password --region "$AWS_REGION" \
+            | docker login --username AWS --password-stdin "${API_IMAGE%%/*}"
+          docker compose --project-name gemini-llm pull
+          docker compose --project-name gemini-llm up -d --wait --wait-timeout 120
+          docker compose --project-name gemini-llm ps
+          DEPLOY_AS_UBUNTU
+          REMOTE
+          } > "$RUNNER_TEMP/deploy-command.sh"
+
+          jq -n --rawfile command "$RUNNER_TEMP/deploy-command.sh" \
+            '{commands: [$command], executionTimeout: ["600"]}' \
+            > "$RUNNER_TEMP/ssm-parameters.json"
+          command_id=$(aws ssm send-command \
+            --instance-ids "$EC2_INSTANCE_ID" \
+            --document-name AWS-RunShellScript \
+            --timeout-seconds 600 \
+            --parameters "file://$RUNNER_TEMP/ssm-parameters.json" \
+            --query 'Command.CommandId' --output text)
+          echo "SSM command: $command_id"
+
+          # Sending the command is not deployment success: await its result.
+          for attempt in {1..180}; do
+            if aws ssm get-command-invocation \
+              --command-id "$command_id" --instance-id "$EC2_INSTANCE_ID" \
+              --output json > "$RUNNER_TEMP/invocation.json" 2> "$RUNNER_TEMP/ssm-error"; then
+              status=$(jq -r '.Status' "$RUNNER_TEMP/invocation.json")
+              case "$status" in
+                Success)
+                  jq -r '.StandardOutputContent' "$RUNNER_TEMP/invocation.json"
+                  exit 0
+                  ;;
+                Pending|InProgress|Delayed|Cancelling) ;;
+                *)
+                  jq -r '.Status, .StandardOutputContent, .StandardErrorContent' "$RUNNER_TEMP/invocation.json"
+                  exit 1
+                  ;;
+              esac
+            elif ! grep -q InvocationDoesNotExist "$RUNNER_TEMP/ssm-error"; then
+              cat "$RUNNER_TEMP/ssm-error" >&2
+              exit 1
+            fi
+            sleep 5
+          done
+          echo "Timed out waiting for SSM command $command_id; inspect it in AWS." >&2
+          exit 1
