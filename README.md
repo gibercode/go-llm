@@ -152,3 +152,4 @@ La actualización recrea un único contenedor y puede producir una interrupción
 breve. No hay rollback automático; un fallo de salud requiere revisar el job y
 volver a desplegar una versión conocida. El healthcheck confirma que el proceso
 responde, no valida la clave ni realiza solicitudes facturables a Gemini.
+
